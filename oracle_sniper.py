@@ -42,6 +42,10 @@ def redact(text):
     text = str(text)
     for pattern, repl in _REDACT_PATTERNS:
         text = pattern.sub(repl, text)
+    # Resource names are account-specific too; keep them out of public Actions logs.
+    display_name = os.environ.get("DISPLAY_NAME", "").strip()
+    if display_name:
+        text = text.replace(display_name, "[instance]")
     return text
 
 
@@ -127,7 +131,9 @@ DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
+RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "300"))
+if RETRY_INTERVAL != 300:
+    fail("RETRY_INTERVAL_SECONDS must be 300 (fixed five-minute retry interval)")
 RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
 
 SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
@@ -182,8 +188,9 @@ def find_existing_instance(compute):
     instances = oci.pagination.list_call_get_all_results(
         compute.list_instances, compartment_id=COMPARTMENT, display_name=DISPLAY_NAME
     ).data
+    # Keep TERMINATING instances visible so a new launch cannot race their deletion.
     for inst in instances:
-        if inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+        if inst.lifecycle_state != "TERMINATED":
             return inst
     return None
 
@@ -235,9 +242,11 @@ def pick_image(compute):
         sort_by="TIMECREATED",
         sort_order="DESC",
     ).data
-    preferred = [i for i in images if "minimal" not in i.display_name.lower()
+    # Prefer the Minimal image, matching the user's selected Ubuntu 24.04 ARM image.
+    preferred = [i for i in images if "minimal" in i.display_name.lower()
                  and "gpu" not in i.display_name.lower()]
-    chosen = (preferred or images or [None])[0]
+    fallback = [i for i in images if "gpu" not in i.display_name.lower()]
+    chosen = (preferred or fallback or images or [None])[0]
     if chosen is None:
         fail(f"No image found for {OS_NAME} {OS_VERSION} on {SHAPE}. Set OCI_IMAGE_OCID.")
     log(f"Using image: {chosen.display_name}")  # public Oracle image name, not secret
@@ -257,14 +266,47 @@ def public_ip_of(compute, network, instance_id):
 
 
 def wait_until_running(compute, instance_id, timeout=600):
-    end = time.time() + timeout
+    end = time.monotonic() + timeout
     state = None
-    while time.time() < end:
+    terminal_or_manual_states = {
+        "RUNNING", "TERMINATED", "TERMINATING", "STOPPING", "STOPPED"
+    }
+    while time.monotonic() < end:
         state = compute.get_instance(instance_id).data.lifecycle_state
-        if state in ("RUNNING", "TERMINATED", "TERMINATING"):
+        if state in terminal_or_manual_states:
             return state
-        time.sleep(10)
+        time.sleep(min(10, max(0, end - time.monotonic())))
     return state
+
+
+def instance_size_label(inst):
+    config = getattr(inst, "shape_config", None)
+    if inst.shape.endswith(".Flex") and config:
+        return f"{config.ocpus:g} OCPU/{config.memory_in_gbs:g} GB"
+    return "fixed size"
+
+
+def notify_running_instance(compute, network, inst, size):
+    """Send the ready details only after OCI reports the instance RUNNING."""
+    mask(inst.id)
+    ip = public_ip_of(compute, network, inst.id)
+    mask(ip)
+    ip_text = ip or "(not assigned yet - check the console)"
+    log("SUCCESS: instance is RUNNING. Details sent by email (not logged).")
+    send_email(
+        "OCI instance created",
+        f"Your Oracle Cloud instance is ready.\n\n"
+        f"Name:      {DISPLAY_NAME}\n"
+        f"Shape:     {inst.shape} ({size})\n"
+        f"Region:    {OCI_CONFIG['region']}\n"
+        f"State:     RUNNING\n"
+        f"Public IP: {ip_text}\n"
+        f"OCID:      {inst.id}\n\n"
+        f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
+        f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
+        f"The GitHub workflow will now disable itself.\n",
+    )
+    set_github_output("done", "true")
 
 
 # --------------------------------------------------------------------------- #
@@ -277,8 +319,45 @@ def run():
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
+    existing = find_existing_instance(compute)
+    if existing:
+        state = existing.lifecycle_state
+        log(f"An instance with the configured name already exists (state: {state}).")
+
+        if state == "RUNNING":
+            notify_running_instance(
+                compute, network, existing, instance_size_label(existing)
+            )
+            return
+
+        if state in ("PROVISIONING", "STARTING"):
+            log("Existing instance is still starting; waiting for RUNNING.")
+            state = wait_until_running(compute, existing.id)
+            if state == "RUNNING":
+                notify_running_instance(
+                    compute, network, existing, instance_size_label(existing)
+                )
+            elif state in ("TERMINATED", "TERMINATING"):
+                log(f"Existing instance reached {state}; next scheduled run will re-check.")
+            else:
+                log(
+                    f"Existing instance is still {state or 'in an unknown state'}; "
+                    "no duplicate launch will be attempted. Next scheduled run will re-check."
+                )
+            return
+
+        if state == "TERMINATING":
+            log("Existing instance is terminating; next scheduled run will re-check.")
+            return
+
+        # A stopped or otherwise non-running instance must not trigger a duplicate launch.
+        log("Existing instance is not RUNNING. No duplicate launch will be attempted.")
+        send_email(
+            "OCI instance needs attention",
+            f"An instance named {DISPLAY_NAME} already exists in state {state}.\n"
+            "The retry workflow will stop to avoid creating a duplicate. "
+            "Please inspect the instance in the OCI Console.",
+        )
         set_github_output("done", "true")
         return
 
@@ -287,6 +366,7 @@ def run():
     image_id = pick_image(compute)
     sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
     log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+    log("Retry policy: try both sizes in order; wait exactly 300 seconds after a failed cycle.")
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
@@ -321,8 +401,11 @@ def run():
                     time.sleep(3)
                     continue
                 if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
+                    log(
+                        f"#{attempt} rate limited (429) - stopping this cycle "
+                        "and waiting the fixed five-minute interval"
+                    )
+                    wait = RETRY_INTERVAL
                     break
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
                     # Quota partly used elsewhere? A smaller size may still fit.
@@ -342,28 +425,23 @@ def run():
             mask(inst.id)
             log(f"Launch accepted with {size}! Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                continue
+            if state == "RUNNING":
+                notify_running_instance(compute, network, inst, size)
+                return
 
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
+            if state in ("TERMINATED", "TERMINATING"):
+                log(
+                    f"Launched instance reached {state}. "
+                    "No second launch will be attempted in this cycle; "
+                    "the next scheduled run will re-check."
+                )
+                return
+
+            log(
+                f"Launch was accepted but the instance is still "
+                f"{state or 'in an unknown state'} after the wait. "
+                "No duplicate launch will be attempted; the next scheduled run will re-check."
             )
-            set_github_output("done", "true")
             return
 
         if time.time() + wait > deadline:
